@@ -7,6 +7,20 @@
 #                    the Notion DB and refresh the cuisine/cuisines fields
 #                    of matching entries in src/data.js (shows diff, asks
 #                    approval).
+#
+# For each restaurant marked "Ready to Publish" in Notion:
+#   - New restaurant (name not yet in data.js): added as before.
+#   - Existing restaurant: its entry is updated in place to match Notion's
+#     current details (cuisine, address, phone, michelin, lat/lng, etc.),
+#     rather than being skipped.
+# For each "Ready to Publish" review under that restaurant:
+#   - No existing review on the same date: appended as a new review.
+#   - A review already exists for that (restaurant, date): its ratings,
+#     body text, and photos are updated in place to match Notion, keeping
+#     its existing review ID.
+# Only fields that actually changed are rewritten, and the diff/summary
+# reports exactly what changed. Every processed page still gets marked
+# Published in Notion, even if data.js needed no changes for it.
 # Requires: $NOTION_KEY, curl, python3, git
 
 set -euo pipefail
@@ -30,13 +44,14 @@ TMP_REV="$TMP_DIR/.tmp-notion-reviews.json"
 TMP_REST_IDS="$TMP_DIR/.tmp-notion-rest-ids"
 TMP_REV_IDS="$TMP_DIR/.tmp-notion-rev-ids"
 TMP_CURL="$TMP_DIR/.tmp-notion-curl-response"
+TMP_COUNTS="$TMP_DIR/.tmp-notion-counts"
 
 NOTION_REST_DB="298028b6e10280788b1ee47e7cacd57b"
 NOTION_REV_DB="298028b6e10280139d12d35f33c66e1f"
 
 # ── Cleanup ───────────────────────────────────────────────────────────────────
 cleanup() {
-  rm -f "$TMP_REST" "$TMP_REV" "$TMP_REST_IDS" "$TMP_REV_IDS" "$TMP_CURL"
+  rm -f "$TMP_REST" "$TMP_REV" "$TMP_REST_IDS" "$TMP_REV_IDS" "$TMP_CURL" "$TMP_COUNTS"
 }
 trap cleanup EXIT
 
@@ -235,6 +250,7 @@ TMP_REST="$TMP_REST" \
 TMP_REV="$TMP_REV" \
 TMP_REST_IDS="$TMP_REST_IDS" \
 TMP_REV_IDS="$TMP_REV_IDS" \
+TMP_COUNTS="$TMP_COUNTS" \
 python3 << 'PYTHON'
 import json, re, sys, os
 
@@ -243,6 +259,7 @@ TMP_REST     = os.environ['TMP_REST']
 TMP_REV      = os.environ['TMP_REV']
 TMP_REST_IDS = os.environ['TMP_REST_IDS']
 TMP_REV_IDS  = os.environ['TMP_REV_IDS']
+TMP_COUNTS   = os.environ['TMP_COUNTS']
 
 with open(DATA_JS_PATH) as f:
     data_js = f.read()
@@ -310,6 +327,101 @@ for m in re.finditer(r'\{\s*id:\s*"(r\d+)"[^}]*name:\s*"([^"]+)"', data_js):
 
 used_rev_ids = set(re.findall(r'id:\s*"(rv\d+\w*)"', data_js))
 
+# Existing reviews, keyed by (restaurantId, date) — the only stable natural
+# key available since data.js doesn't store the Notion page ID. Used to
+# decide whether a Notion review page is a brand-new review or an update to
+# one already published. (If a review's Date is edited in Notion after
+# publishing, it will look like a new review rather than an update to the
+# old one — an accepted limitation of matching by date.)
+existing_review_by_key = {}
+for m in re.finditer(r'\{ id: "(rv\d+\w*)", restaurantId: "(r\d+)", date: "([^"]*)"', data_js):
+    existing_review_by_key[(m.group(2), m.group(3))] = m.group(1)
+
+def find_matching_brace(text, start_idx):
+    """Index of the '}' that closes the '{' at text[start_idx], skipping
+    braces inside double-quoted JS strings (honouring \\ escapes)."""
+    depth = 0
+    in_str = False
+    i = start_idx
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if in_str:
+            if c == '\\':
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+        else:
+            if c == '"':
+                in_str = True
+            elif c == '{':
+                depth += 1
+            elif c == '}':
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+def find_rest_line_idx(lines, name):
+    needle = js_str(name).lower()
+    for i, line in enumerate(lines):
+        m = re.search(r'id: "r\d+", name: "([^"]+)"', line)
+        if m and m.group(1).lower() == needle:
+            return i
+    return None
+
+def replace_quoted_field(line, key, new_value, insert_after_key=None):
+    """Replace `key: "..."` in line with new_value (js-escaped). If the
+    field is missing and insert_after_key is given, insert it right after
+    that field (only if new_value is non-empty). Returns
+    (new_line, old_value_or_None, changed)."""
+    pat = re.compile(rf'{re.escape(key)}: "([^"]*)"')
+    m = pat.search(line)
+    if m:
+        old = m.group(1)
+        if old == new_value:
+            return line, old, False
+        new_line = line[:m.start()] + f'{key}: "{js_str(new_value)}"' + line[m.end():]
+        return new_line, old, True
+    if insert_after_key and new_value:
+        am = re.search(rf'{re.escape(insert_after_key)}: "[^"]*"', line)
+        if am:
+            new_line = line[:am.end()] + f', {key}: "{js_str(new_value)}"' + line[am.end():]
+            return new_line, None, True
+    return line, None, False
+
+def remove_quoted_field(line, key):
+    """Strip `, key: "..."` if present and new Notion value is empty."""
+    pat = re.compile(rf', {re.escape(key)}: "[^"]*"')
+    m = pat.search(line)
+    if not m:
+        return line, False
+    return line[:m.start()] + line[m.end():], True
+
+def replace_num_field(line, key, new_value, is_last):
+    """Replace a bare numeric field (lat/lng). is_last=True means it's
+    followed by the object's closing '}' rather than a comma."""
+    pat = re.compile(rf'{re.escape(key)}: ([^}}]+)\}}') if is_last else re.compile(rf'{re.escape(key)}: ([^,]+),')
+    m = pat.search(line)
+    if not m:
+        return line, None, False
+    old_raw = m.group(1).strip()
+    try:
+        old_f = round(float(old_raw), 6)
+    except ValueError:
+        old_f = None
+    new_f = round(float(new_value), 6) if new_value is not None else None
+    if old_f == new_f:
+        return line, old_raw, False
+    new_str = 'null' if new_value is None else str(new_value)
+    if is_last:
+        new_line = line[:m.start()] + f'{key}: {new_str} }}' + line[m.end():]
+    else:
+        new_line = line[:m.start()] + f'{key}: {new_str},' + line[m.end():]
+    return new_line, old_raw, True
+
 # ── Build Notion review map: restaurant page ID → [review pages] ──────────────
 
 notion_reviews = {}
@@ -319,11 +431,16 @@ for page in reviews_data['results']:
 
 # ── Process each restaurant ───────────────────────────────────────────────────
 
+lines = data_js.split('\n')
+
 new_rest_entries = []
 new_rev_entries  = []
+rev_updates      = []   # (rest_id, rev_id, new_block) — in-place review replacements
 notion_rest_ids  = []
 notion_rev_ids   = []
 summary          = []
+n_rest_new = n_rest_updated = n_rest_unchanged = 0
+n_rev_new = n_rev_updated = n_rev_unchanged = 0
 
 for page in restaurants_data['results']:
     props      = page['properties']
@@ -363,10 +480,69 @@ for page in restaurants_data['results']:
         summary.append(f'        {address}')
         if phone:
             summary.append(f'        Phone: {phone}')
+        n_rest_new += 1
     else:
+        # Existing restaurant: update its entry in place to match Notion's
+        # current details instead of skipping it.
         rest_id = existing_name_to_id[name.lower()]
-        summary.append(f'\n  [SKIP] {name} ({rest_id}) — already in data.js; skipping')
-        continue
+        idx = find_rest_line_idx(lines, name)
+        field_changes = []
+        if idx is not None:
+            line = lines[idx]
+            cuisines_js = ', '.join(f'"{js_str(c)}"' for c in cuisine_tags)
+
+            cm = re.search(r'cuisine: "([^"]*)"', line)
+            if cm and cm.group(1) != cuisine:
+                field_changes.append(f'cuisine: "{cm.group(1)}" → "{cuisine}"')
+                line = line[:cm.start()] + f'cuisine: "{js_str(cuisine)}"' + line[cm.end():]
+
+            csm = re.search(r'cuisines: \[([^\]]*)\]', line)
+            if csm:
+                if csm.group(1) != cuisines_js:
+                    field_changes.append(f'cuisines: [{csm.group(1)}] → [{cuisines_js}]')
+                    line = line[:csm.start()] + f'cuisines: [{cuisines_js}]' + line[csm.end():]
+            else:
+                cm2 = re.search(r'cuisine: "[^"]*"', line)
+                if cm2:
+                    field_changes.append(f'cuisines: (missing) → [{cuisines_js}]')
+                    line = line[:cm2.end()] + f', cuisines: [{cuisines_js}]' + line[cm2.end():]
+
+            line, old, changed = replace_quoted_field(line, 'location', location)
+            if changed: field_changes.append(f'location: "{old}" → "{location}"')
+
+            line, old, changed = replace_quoted_field(line, 'address', address)
+            if changed: field_changes.append(f'address: "{old}" → "{address}"')
+
+            line, old, changed = replace_quoted_field(line, 'website', url)
+            if changed: field_changes.append(f'website: "{old}" → "{url}"')
+
+            if phone:
+                line, old, changed = replace_quoted_field(line, 'phone', phone, insert_after_key='website')
+                if changed: field_changes.append(f'phone: "{old or "(missing)"}" → "{phone}"')
+            else:
+                line, removed = remove_quoted_field(line, 'phone')
+                if removed: field_changes.append('phone: removed')
+
+            line, old, changed = replace_quoted_field(line, 'michelin', michelin)
+            if changed: field_changes.append(f'michelin: "{old}" → "{michelin}"')
+
+            line, old, changed = replace_num_field(line, 'lat', lat, is_last=False)
+            if changed: field_changes.append(f'lat: {old} → {lat}')
+
+            line, old, changed = replace_num_field(line, 'lng', lng, is_last=True)
+            if changed: field_changes.append(f'lng: {old} → {lng}')
+
+            if field_changes:
+                lines[idx] = line
+
+        if field_changes:
+            summary.append(f'\n  [UPDATE] {name} ({rest_id}) — restaurant details changed')
+            for c in field_changes:
+                summary.append(f'        {c}')
+            n_rest_updated += 1
+        else:
+            summary.append(f'\n  [OK]     {name} ({rest_id}) — restaurant details match Notion')
+            n_rest_unchanged += 1
 
     notion_rest_ids.append(f'{notion_pid}\t{name}')
     rest_num = re.search(r'\d+', rest_id).group()
@@ -389,34 +565,69 @@ for page in restaurants_data['results']:
             cap = js_str(captions[i]) if i < len(captions) else ''
             photos.append(f'      {{ src: "{u}", caption: "{cap}" }}')
 
-        rev_id = next_rev_id(rest_num, used_rev_ids)
-        used_rev_ids.add(rev_id)
-        notion_rev_ids.append(f'{notion_rev_pid}\t{name} — {date}')
+        photo_note = (f'  ⚠ caption count mismatch ({len(urls)} URLs / {len(captions)} captions)'
+                      if len(urls) != len(captions) else '')
 
-        new_rev_entries.append(
-            f'  // {rest_id} {name}\n'
-            f'  {{ id: "{rev_id}", restaurantId: "{rest_id}", date: "{date}", '
-            f'tastiness: {tastiness}, specialness: {specialness}, service: {service}, '
-            f'environment: {environment}, value: {value},\n'
-            f'    body: "{body}",\n'
-            f'    photos: [\n'
-            + ',\n'.join(photos) +
-            f'\n    ]\n  }}'
-        )
+        # Match against an existing review by (restaurantId, date) — the
+        # only stable natural key available (data.js doesn't store the
+        # Notion page ID). A Review Date edited after publishing will look
+        # like a new review rather than an update to the old one.
+        existing_rev_id = existing_review_by_key.get((rest_id, date))
 
-        summary.append(f'    Review {rev_id}: {date}')
-        summary.append(f'    T:{tastiness}  Sp:{specialness}  Sv:{service}  E:{environment}  V:{value}')
-        summary.append(f'    Photos: {len(photos)}' +
-                       (f'  ⚠ caption count mismatch ({len(urls)} URLs / {len(captions)} captions)'
-                        if len(urls) != len(captions) else ''))
+        if existing_rev_id is None:
+            rev_id = next_rev_id(rest_num, used_rev_ids)
+            used_rev_ids.add(rev_id)
+            notion_rev_ids.append(f'{notion_rev_pid}\t{name} — {date}')
+
+            new_rev_entries.append(
+                f'  // {rest_id} {name}\n'
+                f'  {{ id: "{rev_id}", restaurantId: "{rest_id}", date: "{date}", '
+                f'tastiness: {tastiness}, specialness: {specialness}, service: {service}, '
+                f'environment: {environment}, value: {value},\n'
+                f'    body: "{body}",\n'
+                f'    photos: [\n'
+                + ',\n'.join(photos) +
+                f'\n    ]\n  }}'
+            )
+
+            summary.append(f'    [NEW REVIEW] {rev_id}: {date}')
+            summary.append(f'    T:{tastiness}  Sp:{specialness}  Sv:{service}  E:{environment}  V:{value}')
+            summary.append(f'    Photos: {len(photos)}{photo_note}')
+            n_rev_new += 1
+        else:
+            rev_id = existing_rev_id
+            notion_rev_ids.append(f'{notion_rev_pid}\t{name} — {date}')
+
+            new_block = (
+                f'{{ id: "{rev_id}", restaurantId: "{rest_id}", date: "{date}", '
+                f'tastiness: {tastiness}, specialness: {specialness}, service: {service}, '
+                f'environment: {environment}, value: {value},\n'
+                f'    body: "{body}",\n'
+                f'    photos: [\n'
+                + ',\n'.join(photos) +
+                f'\n    ]\n  }}'
+            )
+
+            old_block = None
+            om = re.search(rf'\{{ id: "{re.escape(rev_id)}", restaurantId: "{re.escape(rest_id)}"', data_js)
+            if om:
+                oe = find_matching_brace(data_js, om.start())
+                if oe != -1:
+                    old_block = data_js[om.start():oe + 1]
+
+            if old_block == new_block:
+                summary.append(f'    [UNCHANGED REVIEW] {rev_id}: {date}')
+                n_rev_unchanged += 1
+            else:
+                rev_updates.append((rest_id, rev_id, new_block))
+                summary.append(f'    [UPDATED REVIEW] {rev_id}: {date}')
+                summary.append(f'    T:{tastiness}  Sp:{specialness}  Sv:{service}  E:{environment}  V:{value}')
+                summary.append(f'    Photos: {len(photos)}{photo_note}')
+                n_rev_updated += 1
 
 # ── Patch data.js ─────────────────────────────────────────────────────────────
 
-if not new_rest_entries and not new_rev_entries:
-    print('\n  No new content — all entries already exist in data.js.')
-    sys.exit(0)
-
-updated = data_js
+updated = '\n'.join(lines)
 
 if new_rest_entries:
     insert = ',\n' + ',\n'.join(new_rest_entries)
@@ -425,6 +636,19 @@ if new_rest_entries:
         sys.exit(1)
     updated = updated.replace('\n];\n\n// Photo placeholder',
                                insert + '\n];\n\n// Photo placeholder', 1)
+
+# Apply in-place review updates before appending new reviews, each one
+# re-locating its block fresh in the current `updated` text so an earlier
+# replacement (which changes length/content) can't shift later offsets.
+for rest_id, rev_id, new_block in rev_updates:
+    m = re.search(rf'\{{ id: "{re.escape(rev_id)}", restaurantId: "{re.escape(rest_id)}"', updated)
+    if not m:
+        continue  # defensive — shouldn't happen
+    obj_start = m.start()
+    obj_end = find_matching_brace(updated, obj_start)
+    if obj_end == -1:
+        continue  # defensive — malformed data.js, leave untouched
+    updated = updated[:obj_start] + new_block + updated[obj_end + 1:]
 
 if new_rev_entries:
     insert = ',\n\n' + ',\n\n'.join(new_rev_entries)
@@ -440,7 +664,8 @@ with open(DATA_JS_PATH, 'w') as f:
 # ── Write Notion IDs for shell PATCH step ─────────────────────────────────────
 # One "page_id<TAB>label" per line, each line newline-terminated. The trailing
 # newline matters: `while read` skips a final unterminated line, which silently
-# dropped the last entry from the PATCH loop.
+# dropped the last entry from the PATCH loop. Every processed page (new,
+# updated, or unchanged) is written here — all of them get marked Published.
 
 with open(TMP_REST_IDS, 'w') as f:
     for line in notion_rest_ids:
@@ -448,6 +673,14 @@ with open(TMP_REST_IDS, 'w') as f:
 with open(TMP_REV_IDS, 'w') as f:
     for line in notion_rev_ids:
         f.write(line + '\n')
+
+with open(TMP_COUNTS, 'w') as f:
+    f.write(f'REST_NEW={n_rest_new}\n')
+    f.write(f'REST_UPDATED={n_rest_updated}\n')
+    f.write(f'REST_UNCHANGED={n_rest_unchanged}\n')
+    f.write(f'REV_NEW={n_rev_new}\n')
+    f.write(f'REV_UPDATED={n_rev_updated}\n')
+    f.write(f'REV_UNCHANGED={n_rev_unchanged}\n')
 
 # ── Print summary ─────────────────────────────────────────────────────────────
 
@@ -458,15 +691,21 @@ print('─' * 62)
 for line in summary:
     print(line)
 print('─' * 62)
-print(f'  {len(new_rest_entries)} new restaurant(s), {len(new_rev_entries)} new review(s)')
+print(f'  Restaurants: {n_rest_new} new, {n_rest_updated} updated, {n_rest_unchanged} unchanged')
+print(f'  Reviews:     {n_rev_new} new, {n_rev_updated} updated, {n_rev_unchanged} unchanged')
+print('─' * 62)
+if updated == data_js:
+    print('  No actual content changes — data.js already matched Notion.')
 print('─' * 62)
 
 PYTHON
 
-# The Python step exits early (without writing the ID files) when there is no
-# new content — make sure they exist before anything below reads them.
+# The Python step always writes these now (every processed page — new,
+# updated, or unchanged — needs to be marked Published below), but keep the
+# guard as cheap insurance against an unexpected early exit.
 [ -f "$TMP_REST_IDS" ] || : > "$TMP_REST_IDS"
 [ -f "$TMP_REV_IDS" ]  || : > "$TMP_REV_IDS"
+[ -f "$TMP_COUNTS" ]   || : > "$TMP_COUNTS"
 
 # ── 3. Show diff and prompt for approval ─────────────────────────────────────
 echo ""
@@ -478,6 +717,11 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "── [DRY RUN] Reverting src/data.js ──────────────────────────────────"
   git checkout -- src/data.js
   echo "  src/data.js reverted — no changes written."
+elif git diff --quiet src/data.js; then
+  echo ""
+  echo "  No content changes — data.js already matches Notion for every"
+  echo "  Ready-to-Publish entry. Skipping commit; still marking Notion"
+  echo "  statuses as Published below."
 else
   echo ""
   echo "Type 'approve' to commit, push, and mark Published in Notion."
@@ -495,8 +739,9 @@ else
   echo ""
   echo "── Committing and pushing ────────────────────────────────────────────"
 
-  NREST_NEW=$(python3 -c "print(sum(1 for l in open('$TMP_REST_IDS') if l.strip()))")
-  NREV_NEW=$(python3  -c "print(sum(1 for l in open('$TMP_REV_IDS')  if l.strip()))")
+  # shellcheck disable=SC1090 — written by the Python step above, trusted content.
+  . "$TMP_COUNTS"
+  MSG="Publish from Notion: ${REST_NEW:-0} new/${REST_UPDATED:-0} updated restaurant(s), ${REV_NEW:-0} new/${REV_UPDATED:-0} updated review(s)"
 
   echo "  Pulling latest remote changes before commit..."
   git stash
@@ -504,7 +749,7 @@ else
   git stash pop
 
   git add src/data.js
-  git commit -m "Publish ${NREST_NEW} restaurant(s) and ${NREV_NEW} review(s) from Notion"
+  git commit -m "$MSG"
 
   git push origin main
   echo "  Pushed to main."
