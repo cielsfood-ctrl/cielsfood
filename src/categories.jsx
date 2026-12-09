@@ -4,7 +4,7 @@ function CategoriesPage() {
   const cats = [
   {
     id: "I", name: "Tastiness", kind: "Main Category",
-    desc: "A score for how delicious the food is, from 1 to 10.",
+    desc: "A score for how delicious the food is, from 1 to 10. Each dish is judged on flavour harmony, ingredient quality and technique, as they come through in flavour and texture. The overall score is the average of all dishes tried, rounded to the nearest half point.",
     low: "Catastrophically repulsive food that the restaurant should be embarrassed by.",
     mid: "Average; competently cooked but unremarkable, with flaws that hold it back.",
     high: "Culinary perfection; the very pinnacle of flavour and technique."
